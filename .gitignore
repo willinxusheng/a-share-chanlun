@@ -5,6 +5,7 @@ index.html
 version.json
 quality_cert.json
 plan/plan.json
+minute_klines.json
 sentiment/.em_fresh
 sentiment/.sent_mode
 

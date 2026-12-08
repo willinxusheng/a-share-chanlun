@@ -250,6 +250,14 @@ jobs:
           # 使跨项目锚点对照随其波浪节点更新而更新。拉取失败不阻断(沿用已提交的内置快照兜底)。
           # 该仓库已设为 public, 无需 token 即可 curl 公开 raw 文件。
           python sentiment/sync_other_fib.py || echo "WARN: 同步另一斐波那契项目波浪节点失败, 沿用内置快照 other_fib_nodes.json"
+          # R556: 大小级别区间套（日线→30F→5F 逐级收敛）分钟数据现算。
+          # 非关键增强：失败不吞(打 warning 注解)、也不阻断 —— report.py 对产物缺失/过期
+          # 一律降级为 bias=0「不调置信度」，预测主链完全不受影响。
+          if python interval_nest.py --fetch; then
+            echo "R556 区间套分钟数据就绪"
+          else
+            echo "::warning::R556 分钟K线抓取失败, 本次区间套不激活(预测主链不受影响)"
+          fi
           python report.py
           # P2: 生成 index.html 前注入「缠论雷达入口按钮」到主报告 header 右上角
           # (替代旧版顶部信号横幅; 读 report.html, 恒可注入, 不依赖 radar.json)

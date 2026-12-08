@@ -1,0 +1,94 @@
+# -*- coding: utf-8 -*-
+"""
+audit_interval_nest.py — R556 大小级别区间套「数据链」独立门禁（审计轮专用，不挂 CI 阻断）
+
+为什么需要：分钟产物与 R549 的情绪产物同属「CI 每班现算、不回写仓库」类型，
+一旦 asof 与日线错位、某级别静默缺失或 bar 损坏，report.py 会整体降级为
+「不调置信度」——页面不报错、功能悄悄失效，正是 R549 那类静默漂移。
+本门禁把数据链显式钉死：对齐 / 覆盖 / OHLC 自洽 / 日期单调 / bias 边界。
+
+降级态（产物不存在）不算故障：输出 ⚠️ 并放行（设计为可缺失），
+但**产物存在却损坏**一律 ❌ 且退出码 1。
+
+用法: python3 audit_interval_nest.py
+"""
+import json
+import os
+import sys
+
+import chanlun
+import interval_nest
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+SYMS = ["sh000001", "sh000300", "sz399001", "sz399006", "sh000905"]
+
+
+def run():
+    print("=== 大小级别区间套数据链门禁 (audit_interval_nest, R556) ===")
+    dpath = os.path.join(BASE, "data.json")
+    mpath = os.path.join(BASE, "minute_klines.json")
+    data = json.load(open(dpath, encoding="utf-8"))
+    last_date = max(v["meta"]["last_date"] for v in data.values())
+
+    if not os.path.exists(mpath):
+        print("  ⚠️ minute_klines.json 不存在（降级态：区间套不参与预测，非故障）")
+        print("  OK: 降级态放行（report.py 已验证会自动显示「不调置信度」）")
+        return True
+    rec = json.load(open(mpath, encoding="utf-8"))
+    problems = []
+
+    if rec.get("asof") != last_date:
+        problems.append("asof=%s 与日线末根 %s 不一致（错配须整体不激活）"
+                        % (rec.get("asof"), last_date))
+    syms = rec.get("syms") or {}
+    for s in SYMS:
+        if s not in syms:
+            problems.append("%s: 缺整段分钟数据" % s)
+            continue
+        for p in interval_nest.PERIODS:
+            bars = (syms[s] or {}).get(p)
+            if not isinstance(bars, list) or len(bars) < 60:
+                problems.append("%s.%s: 序列缺失或不足 60 根" % (s, p))
+                continue
+            prev = None
+            for i, b in enumerate(bars):
+                o, c, h, l = b["open"], b["close"], b["high"], b["low"]
+                if not (h >= max(o, c) and l <= min(o, c) and h >= l and l > 0):
+                    problems.append("%s.%s[%d]: OHLC 不自洽" % (s, p, i))
+                if b.get("volume", 0) < 0:
+                    problems.append("%s.%s[%d]: 负成交量" % (s, p, i))
+                dt = b.get("date", "")
+                if prev is not None and dt <= prev:
+                    problems.append("%s.%s[%d]: 日期非单调 (%s<=%s)" % (s, p, i, dt, prev))
+                prev = dt
+            # 末根必须落在日线末根当天（防用旧分钟数据套新日线）
+            if bars[-1]["date"][:10] != last_date:
+                problems.append("%s.%s: 末根 %s 与日线 %s 不同日" % (s, p, bars[-1]["date"][:10], last_date))
+
+    # 分析链与 bias 边界
+    results = {s: chanlun.analyze(data[s]["klines"]) for s in SYMS}
+    out = interval_nest.load_and_analyze(data, results, last_date, path=mpath)
+    for s in SYMS:
+        v = out.get(s) or {}
+        if not isinstance(v.get("bias"), int) or abs(v["bias"]) > 6:
+            problems.append("%s: bias 越界 %r（须 ∈[-6,6]）" % (s, v.get("bias")))
+        if not v.get("status") or not v.get("desc"):
+            problems.append("%s: status/desc 为空" % s)
+        if v.get("available") and not v.get("levels"):
+            problems.append("%s: 激活态却无三级明细" % s)
+    _sum = sum(v.get("bias", 0) for v in out.values())
+    print("  asof=%s | 5 指数 × 2 周期 | 激活=%d | bias 合计=%+d | 单点最大=±%d"
+          % (rec.get("asof"), sum(1 for v in out.values() if v.get("available")),
+             _sum, max((abs(v.get("bias", 0)) for v in out.values()), default=0)))
+
+    if problems:
+        print("  FAIL(%d 项):" % len(problems))
+        for p in problems[:30]:
+            print("    ❌ " + p)
+        return False
+    print("  OK: 分钟数据对齐/覆盖/OHLC/单调/bias 边界全部通过")
+    return True
+
+
+if __name__ == "__main__":
+    sys.exit(0 if run() else 1)

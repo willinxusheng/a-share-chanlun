@@ -8,6 +8,8 @@ import math
 import ast
 from datetime import datetime, timedelta, timezone
 from chanlun import analyze, backtest_signals, MIN_BI_PCT_WEEK, health_score, forecast_confidence, forward_vol, adaptive_horizon, classify, realized_vol_annualized, KNOWN_PIVOTS, _date_diff, MIN_BI_PCT_MONTH, backtest_robustness, backtest_paths, _path_targets, market_breadth, regime_factor, classify_regime, SC_BULL, SC_BEAR, build_seg_zhongshu, SEG_BC_ACTIVE_GAP, BC_AREA_RATIO_TH, SEG_BC_FRESH_DAYS, bc_invalidation, bi_macd_area
+# R556: 大小级别区间套（日线 → 30F → 5F 逐级收敛）作为推演置信度依据之一。
+import interval_nest
 # R525: `bi_macd_area` 新增 import —— 仅用于「末笔（未完成笔）衰竭度」前瞻披露，
 #   与引擎 find_beichi 的判据**同源**（规则 20：不另写一份面积口径）。
 
@@ -4576,8 +4578,16 @@ def main():
         # classify() 返回字典不含 ma_alignment（均线排列由 analyze 单独计算），重算会丢弃它——
         # 回写以恢复卡片「均线排列」显示与 health/forecast 的「均线多空排列交叉验证」惩罚逻辑。
         _r["classify"]["ma_alignment"] = _old_cls.get("ma_alignment")
+    # R556: 大小级别区间套（日线→30F→5F 逐级收敛）作为预测依据之一。
+    # 必须在 scores 之前算好（conf 会经 `p_main += (conf-50)/100*0.30` 传导到主路径概率），
+    # 且放在 classify 重算之后（要用最终 scenario 极性定 bias 方向）。
+    # 产物缺失/过期/异常一律降级为 bias=0，不阻断报告（与情绪板块同款优雅降级）。
+    nest_results = interval_nest.load_and_analyze(data, results, last_date)
     scores = {sym: (health_score(d["klines"], results[sym], results_week[sym]["classify"]),
-                    forecast_confidence(results[sym], results_week[sym]["classify"], backtests[sym], breadth_bias=_breadth_bias))
+                    max(0, min(100, int(forecast_confidence(
+                        results[sym], results_week[sym]["classify"], backtests[sym],
+                        breadth_bias=_breadth_bias)
+                        + (nest_results.get(sym) or {}).get("bias", 0)))))
               for sym, d in data.items()}
 
     _bcolor = {"多头主导": RED, "偏多（高层级有分歧）": GOLD, "分歧震荡": GOLD,
@@ -4614,6 +4624,68 @@ def main():
                       f'<b style="color:{_bcolor}">{bd["composite"]["score"]:+.2f}</b>（{bd["composite"]["label"]}）· '
                       f'已折算为「全市场对齐度」±8 反馈进各指数推演置信度。</p>'
                       f'</div>')
+
+    # ---- R556: 大小级别区间套面板（日线 → 30F → 5F 逐级收敛）----
+    # 与上方「日 / 周 / 月三级区间套」互补：那个是三个宏观级别的**方向联立**（横向投票）；
+    # 本面板是缠论区间套定理原本意义的「大级别背驰定方向、逐级向下细分定位」（纵向递归）。
+    _nest_rows = []
+    for _ns, _nd in data.items():
+        _nv = nest_results.get(_ns) or {}
+        _lvs = _nv.get("levels") or []
+        def _ncell(i):
+            return _lvs[i]["text"] if i < len(_lvs) else "—"
+        _lv = _nv.get("level", 0)
+        _st = _nv.get("status", "—")
+        _stc = "#b45309" if _lv >= 3 else ("#0891b2" if _lv == 2 else "#64748b")
+        if not _nv.get("available"):
+            _stc = "#94a3b8"
+        _str = _nv.get("strength", "—")
+        _str_txt = ("%s确认" % _str) if _str not in ("—", "", None) else "不适用"
+        _bias = _nv.get("bias", 0)
+        if _bias > 0:
+            _btxt, _bc = "+%d 支持主路径" % _bias, BLUE
+        elif _bias < 0:
+            _btxt, _bc = "%d 转折预警" % _bias, "#d97706"
+        else:
+            _btxt, _bc = "不调置信度", "#94a3b8"
+        _td = 'style="padding:6px 8px;border-bottom:1px solid #e2e8f0;vertical-align:top;color:#334155"'
+        _nest_rows.append(
+            f'<tr><td {_td}><b>{_nd["name"]}</b></td>'
+            f'<td {_td}>{_ncell(0)}</td><td {_td}>{_ncell(1)}</td><td {_td}>{_ncell(2)}</td>'
+            f'<td {_td}><b style="color:{_stc}">{_st}</b>'
+            f'<div style="color:#94a3b8;font-size:11px">L{_lv} · {_str_txt}</div></td>'
+            f'<td {_td}><b style="color:{_bc}">{_btxt}</b></td></tr>')
+    _nspan = next((v["span"] for v in nest_results.values() if v.get("span")), {})
+    _span_txt = ""
+    if _nspan:
+        _span_txt = ("30F %s → %s（%d 根）· 5F %s → %s（%d 根）" % (
+            _nspan["m30"]["first"], _nspan["m30"]["last"], _nspan["m30"]["n"],
+            _nspan["m5"]["first"], _nspan["m5"]["last"], _nspan["m5"]["n"]))
+    _nbias_sum = sum((v.get("bias", 0) for v in nest_results.values()), 0)
+    _nbias_max = max((abs(v.get("bias", 0)) for v in nest_results.values()), default=0)
+    _th = 'style="padding:6px 8px;text-align:left;color:#475569;font-weight:600;background:#f8fafc;border-bottom:2px solid #cbd5e1;white-space:nowrap"'
+    nest_panel = (
+        f'<div class="panel" style="border-left:4px solid #7c3aed;margin:4px 0 16px">'
+        f'<h4 style="font-size:15px;color:{BLUE};margin-bottom:8px">大小级别区间套 · 日线 → 30F → 5F 逐级收敛定位 '
+        f'<span style="font-size:12px;color:#64748b;font-weight:400">（缠论区间套定理 · 数据截至 {last_date}）</span></h4>'
+        f'<div class="tablescroll"><table style="width:100%;border-collapse:collapse;font-size:12px">'
+        f'<thead><tr><th {_th}>指数</th><th {_th}>大级别（日线）</th><th {_th}>次级别（30F）</th>'
+        f'<th {_th}>小级别（5F）</th><th {_th}>收敛状态</th><th {_th}>对推演置信度</th></tr></thead>'
+        f'<tbody>{"".join(_nest_rows)}</tbody></table></div>'
+        f'<p style="font-size:12px;color:#334155;line-height:1.75;margin-top:10px">'
+        f'<b>与上方「日 / 周 / 月三级区间套」的区别</b>：上方是三个宏观级别的<b>方向联立共振</b>（横向投票）；'
+        f'本面板是缠论原本意义的<b>大级别背驰定方向 → 次级别 → 小级别逐级收敛定位转折点</b>（纵向递归）。'
+        f'「强确认」= 该级别真出现同向背驰；「弱确认」= 仅末笔转向、该级别背驰未成立（如实降权，不冒充收敛）。'
+        f'大级别无近端背驰时区间套定理不适用，仅以「次级趋势同步」作 ±2 的轻判据。</p>'
+        f'<p style="font-size:12px;color:#334155;line-height:1.75">'
+        f'<b>作为预测依据</b>：收敛方向与主路径同向 → 上调推演置信度；收敛指向转折（与主路径反向）→ '
+        f'<b>提前预警、下调主路径概率</b>。置信度经 <code>conf → p_main += (conf−50)/100×0.30</code> 传导。'
+        f'本日 bias 合计 <b>{_nbias_sum:+d}</b>、单点最大 ±{_nbias_max} ⇒ 对主路径概率影响 ≤0.018，幅度刻意保守。</p>'
+        f'<p style="font-size:11px;color:#64748b;line-height:1.7;margin-top:6px">'
+        f'数据边界：{_span_txt}。{interval_nest.SAMPLE_NOTE} '
+        f'分钟序列无长历史、不能做滚动样本外回测，故本项只作结构性判据，<b>不宣称统计增益或胜率改善</b>；'
+        f'分钟末根与日线末根 {last_date} 对齐后才激活，产物缺失/过期自动降级为「不调置信度」。</p>'
+        f'</div>')
 
     # ---- R492: 「今日结构信号」横幅（页面顶部常驻）----
     # 回答用户的问题「当天最新 K 线出现背驰，你以什么标识提醒我」：把**当前活跃**的段级
@@ -6072,6 +6144,7 @@ def main():
   <h2 class="sec" id="s1">一、决策总览</h2>
   <div class="cards">{"".join(cards)}</div>
   {breadth_banner}
+  {nest_panel}
   <div class="hero">
     <div class="kpi" style="border-top:3px solid {RED}"><div class="kpi-v" style="color:{RED}">{n_multi}</div><div class="kpi-l">多头延续</div></div>
     <div class="kpi" style="border-top:3px solid #d97706"><div class="kpi-v" style="color:#d97706">{n_osc}</div><div class="kpi-l">震荡偏多</div></div>
