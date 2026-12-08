@@ -76,6 +76,44 @@ def run():
             problems.append("%s: status/desc 为空" % s)
         if v.get("available") and not v.get("levels"):
             problems.append("%s: 激活态却无三级明细" % s)
+
+    # ---- R557: 证据强度单调性 / 倒挂回归合成断言 ----
+    # 21 道原有门禁对「把双末笔转向抬成 L3」全部放行(rc=0)，属盲区。
+    # 这里直接调用生产纯函数 convergence_grade，把判定口径与幅度表钉死。
+    _seq = [(1, "—"), (2, "弱"), (2, "强"), (3, "弱"), (3, "强")]
+    _mags = [interval_nest.MAG_BY.get(k, 0) for k in _seq]
+    if _mags != sorted(_mags) or len(set(_mags)) != len(_mags):
+        problems.append("bias 幅度表非严格单调递增: %r" % (_mags,))
+    _g = {p: interval_nest.convergence_grade(*p) for p in
+          [(-1, 0), (0, 0), (0, 2), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)]}
+    for _p, (_lv, _st, _mag) in _g.items():
+        if not (0 <= _mag <= 6):
+            problems.append("convergence_grade%s mag=%d 越界" % (_p, _mag))
+    if _g[(2, 0)][2] <= _g[(1, 1)][2]:
+        problems.append("证据倒挂回归: 30F真背驰 bias=%d <= 双末笔转向 bias=%d"
+                        % (_g[(2, 0)][2], _g[(1, 1)][2]))
+    if _g[(1, 2)][0] >= 3:
+        problems.append("不可跳级被破坏: (1,2) 判为 L%d" % _g[(1, 2)][0])
+    if _g[(2, 1)][0] != 3 or _g[(2, 2)][0] != 3:
+        problems.append("L3 门槛异常: (2,1)=L%d (2,2)=L%d" % (_g[(2, 1)][0], _g[(2, 2)][0]))
+    # 生产实际输出与纯函数一致性（levels.confirmed 如实记录 g30/g5，可反推）
+    for s in SYMS:
+        v = out.get(s) or {}
+        if not v.get("available") or v.get("pivot_dir", 0) == 0:
+            continue
+        conf = [x.get("confirmed", 0) for x in (v.get("levels") or [])]
+        if len(conf) != 3:
+            problems.append("%s: 三级明细不足 3 行" % s)
+            continue
+        _lv, _st, _mag = interval_nest.convergence_grade(conf[1], conf[2])
+        _expect = _mag if (v.get("polarity", 0) != 0 and _lv >= 2) else 0
+        if _lv != v.get("level") or abs(v.get("bias", 0)) != _expect:
+            problems.append("%s: 实际(L%d,bias%d) 与 convergence_grade(%d,%d)=(L%d,mag%d) 不符"
+                            % (s, v.get("level", 0), v.get("bias", 0),
+                               conf[1], conf[2], _lv, _mag))
+    print("  R557 单调性: %r | 倒挂断言 30F真背驰=%d > 双末笔转向=%d | 不可跳级(1,2)=L%d"
+          % (_mags, _g[(2, 0)][2], _g[(1, 1)][2], _g[(1, 2)][0]))
+
     _sum = sum(v.get("bias", 0) for v in out.values())
     print("  asof=%s | 5 指数 × 2 周期 | 激活=%d | bias 合计=%+d | 单点最大=±%d"
           % (rec.get("asof"), sum(1 for v in out.values() if v.get("available")),

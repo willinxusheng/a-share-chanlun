@@ -45,8 +45,8 @@ N_BARS = 320
 MIN_BI_M30 = 0.0030
 MIN_BI_M5 = 0.0015
 
-# 与日线 forecast_confidence 同口径的近端背驰窗口（最后 3 支已完成笔）
-BC_WINDOW = 4
+# 近端背驰窗口由 chanlun.recent_beichis 统一定义（bi_index >= len(bis)-4，
+# 即最后 3 支已完成笔）。本模块不另设常量，避免与日线主链产生第二份口径。
 
 SAMPLE_NOTE = (
     "腾讯分钟接口固定最多 320 根：30F≈40 交易日、5F≈7 交易日，无长历史，"
@@ -108,7 +108,16 @@ def fetch_all(out_path=OUT_PATH):
     """抓取 5 指数 × 2 周期。asof 取日线末根，保证与日线序列对齐。"""
     d = json.load(open(os.path.join(BASE, "data.json"), encoding="utf-8"))
     syms = list(d.keys())
-    asof = d[syms[0]]["klines"][-1]["date"]
+    # R557: asof 必须与 report.py(L4511) / audit_interval_nest.py 同源 —— 取各指数
+    #   meta.last_date 的最大值。旧实现取 d[syms[0]]["klines"][-1]["date"]，一旦第一个
+    #   指数停牌/日线滞后，写出的 asof 就比 report 用的 last_date 旧，导致整份分钟产物
+    #   被 load_and_analyze 判为错配而静默全量降级（R549 同类静默漂移）。
+    asof = max(v["meta"]["last_date"] for v in d.values())
+    for s in syms:
+        _k = d[s]["klines"][-1]["date"]
+        _m = d[s]["meta"]["last_date"]
+        if _k != _m:
+            print("  WARN %s klines末根(%s) 与 meta.last_date(%s) 不一致，如实记录" % (s, _k, _m))
     rec = {"asof": asof, "generated_at": datetime.now(timezone(timedelta(hours=8))).isoformat(),
            "n_bars_limit": N_BARS, "periods": list(PERIODS), "syms": {}, "errors": []}
     for sym in syms:
@@ -173,6 +182,36 @@ def _confirm(state, pivot_dir):
     return 0, "待确认"
 
 
+# 收敛级别 → 置信度幅度（R557 严格单调：L1=0 < L2弱2 < L2强3 < L3弱4 < L3强6）
+MAG_BY = {(3, "强"): 6, (3, "弱"): 4, (2, "强"): 3, (2, "弱"): 2}
+
+
+def convergence_grade(g30, g5):
+    """R557: 由 30F / 5F 两档确认级别裁定 (level, strength, bias 幅度)。
+
+    纯函数、不依赖行情，供生产链与 audit_interval_nest 合成断言共用（唯一来源）。
+    缠论区间套定理要求**次级别出现背驰段**才算该级别完成收敛定位；
+    「末笔转向」(grade=1) 只是方向印证，不能单独把收敛级别抬到 L3，
+    更不能让「双弱确认」拿到比「30F 真背驰」更高的置信度幅度。
+
+    ★ R556 倒挂回归点：旧实现 `g30>=1 and g5>=1 → L3`，使 (1,1) 拿到 L3弱=4，
+      而 (2,0) 只拿到 L2强=3 —— 证据弱者反而权重更高。本函数把 L3 门槛收紧到
+      `g30==2 且 g5>=1`，幅度表随之严格单调，杜绝倒挂。
+    """
+    strong30, strong5 = (g30 == 2), (g5 == 2)
+    if g30 == -1:
+        level, strength = 0, "—"
+    elif strong30 and g5 >= 1:
+        level = 3
+        strength = "强" if strong5 else "弱"
+    elif g30 >= 1:
+        level = 2
+        strength = "强" if strong30 else "弱"
+    else:
+        level, strength = 1, "—"
+    return level, strength, MAG_BY.get((level, strength), 0)
+
+
 def _unavailable(reason):
     return {"available": False, "status": "数据不可用", "desc": reason,
             "bias": 0, "level": 0, "levels": [], "span": {}, "note": SAMPLE_NOTE,
@@ -233,21 +272,24 @@ def analyze_nesting(day_r, rec_sym, day_asof):
                 "level": 0, "levels": levels, "span": span, "note": SAMPLE_NOTE,
                 "strength": "—", "pivot_dir": 0, "polarity": polarity}
 
-    # 严格区间套：逐级收敛（必须逐级，不能跳级）；强/弱按该级别是否真出现同向背驰区分
+    # 严格区间套：逐级收敛（必须逐级，不能跳级）。
+    # R557 修正：真背驰才算该级别「已收敛定位」；仅「末笔转向」只是方向印证，
+    #   不能把 L2 抬成 L3，更不能让「双弱确认」拿到比「30F 真背驰」更高的置信度幅度。
+    #   R556 旧实现 (g30=1,g5=1) 也判 L3 ⇒ 两级别都无背驰的上证拿 +4，而 30F 真同向
+    #   背驰的深证成指只拿 L2强 +3，证据强度与置信度倒挂。现统一由 convergence_grade 裁定。
     g30, t30 = _confirm(s30, pivot_dir)
     g5, t5 = _confirm(s5, pivot_dir)
-    if g30 == -1:
-        level, status, strength = 0, "未收敛（次级别反向）", "—"
-    elif g30 >= 1 and g5 >= 1:
-        level = 3
-        strength = "强" if (g30 == 2 and g5 == 2) else "弱"
-        status = "三级收敛（双级别背驰）" if strength == "强" else "三级收敛（方向确认·背驰未全）"
-    elif g30 >= 1:
-        level = 2
-        strength = "强" if g30 == 2 else "弱"
-        status = "两级收敛（30F %s）" % ("同向背驰" if g30 == 2 else "仅末笔转向")
+    level, strength, mag = convergence_grade(g30, g5)
+    strong30, strong5 = (g30 == 2), (g5 == 2)
+    if level == 0:
+        status = "未收敛（次级别反向）"
+    elif level == 3:
+        status = ("三级收敛（30F/5F 双背驰）" if strong5
+                  else "三级收敛（30F 背驰 · 5F 仅方向确认）")
+    elif level == 2:
+        status = "两级收敛（30F %s）" % ("同向背驰" if strong30 else "仅末笔转向")
     else:
-        level, status, strength = 1, "仅大级别背驰", "—"
+        status = "仅大级别背驰（次级别未确认）"
 
     pdir_txt = "底背驰→潜在向上拐点" if pivot_dir == 1 else "顶背驰→潜在向下拐点"
     levels = [
@@ -258,21 +300,28 @@ def analyze_nesting(day_r, rec_sym, day_asof):
          "n_bi": s30["n_bi"], "confirmed": g30},
         {"name": "5F(小)", "text": "%d笔/末笔%s · 近端背驰%d · %s"
          % (s5["n_bi"], _arrow(s5["last_bi_dir"]), s5["n_bc_recent"], t5),
-         "n_bi": s5["n_bi"], "confirmed": g5 if g30 >= 1 else 0},
+         "n_bi": s5["n_bi"], "confirmed": g5},
     ]
+    # 如实披露被「逐级不可跳级」原则压下的小级别信号，不静默丢弃（R557）。
+    _g5_note = ""
+    if g30 == -1 and g5 >= 1:
+        _g5_note = "；5F %s 与 30F 反向并存，级别冲突如实披露" % t5
+    elif g5 >= 1 and g30 == 0:
+        _g5_note = "；5F %s，但 30F 未确认，按逐级不可跳级原则不计入收敛" % t5
+    elif g5 == 2 and g30 == 1:
+        _g5_note = "；5F 已同向背驰，但 30F 仅末笔转向，按不可跳级原则不抬升收敛级别"
+    _str_note = ("（%s确认）" % strength) if strength != "—" else ""
     # 置信度方向与幅度：收敛若与当前主路径同向 ⇒ 提升主路径概率；
     # 收敛指向转折（与主路径反向）⇒ 提前预警、下调主路径概率。情景中性时不调。
-    # 幅度按收敛强度分级（强 6/3、弱 4/2），最大 ±6 ⇒ p_main 影响 ≤0.018，刻意保守：
-    # 分钟序列无长历史、不能回测校准，故只作小幅结构性修正，不宣称统计增益。
-    mag_by = {(3, "强"): 6, (3, "弱"): 4, (2, "强"): 3, (2, "弱"): 2}
+    # mag 由 convergence_grade 给出（唯一来源），最大 ±6 ⇒ p_main 影响 ≤0.018，
+    # 刻意保守：分钟序列无长历史、不能回测校准，只作小幅结构性修正，不宣称统计增益。
     if level >= 2 and polarity != 0:
-        mag = mag_by.get((level, strength), 0)
         bias = mag if pivot_dir == polarity else -mag
         eff = "支持主路径(+%d)" % mag if bias > 0 else "转折预警(%d)" % bias
     else:
         bias, eff = 0, "不调置信度"
-    desc = ("%s → 30F %s → 5F %s；%s（%s确认），%s。"
-            % (pdir_txt, t30, t5, status, strength, eff))
+    desc = ("%s → 30F %s → 5F %s；%s%s，%s%s。"
+            % (pdir_txt, t30, t5, status, _str_note, eff, _g5_note))
     return {"available": True, "status": status, "desc": desc, "bias": bias,
             "level": level, "levels": levels, "span": span, "note": SAMPLE_NOTE,
             "strength": strength, "pivot_dir": pivot_dir, "polarity": polarity}

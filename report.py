@@ -4655,19 +4655,35 @@ def main():
             f'<td {_td}><b style="color:{_stc}">{_st}</b>'
             f'<div style="color:#94a3b8;font-size:11px">L{_lv} · {_str_txt}</div></td>'
             f'<td {_td}><b style="color:{_bc}">{_btxt}</b></td></tr>')
-    _nspan = next((v["span"] for v in nest_results.values() if v.get("span")), {})
-    _span_txt = ""
-    if _nspan:
-        _span_txt = ("30F %s → %s（%d 根）· 5F %s → %s（%d 根）" % (
-            _nspan["m30"]["first"], _nspan["m30"]["last"], _nspan["m30"]["n"],
-            _nspan["m5"]["first"], _nspan["m5"]["last"], _nspan["m5"]["n"]))
+    # R557 面板诚实性：旧实现取「第一个有 span 的指数」代表全表（以偏概全），
+    #   且全降级时 _span_txt 为空 ⇒ 页面出现「数据边界：。」；说明段却仍写
+    #   「分钟末根与日线末根 {last_date} 对齐后才激活」，暗示已对齐。
+    #   改为：统计激活数、跨度取激活样本并集（含根数区间）、降级态显式说明原因。
+    _nest_active = [v for v in nest_results.values() if v.get("available") and v.get("span")]
+    _nest_n_active = len(_nest_active)
+    if _nest_active:
+        def _rng(vals):
+            return ("%d" % vals[0]) if len(set(vals)) == 1 else ("%d~%d" % (min(vals), max(vals)))
+        _span_txt = ("%d 个激活指数：30F %s → %s（%s 根）· 5F %s → %s（%s 根）"
+                     % (_nest_n_active,
+                        min(v["span"]["m30"]["first"] for v in _nest_active),
+                        max(v["span"]["m30"]["last"] for v in _nest_active),
+                        _rng([v["span"]["m30"]["n"] for v in _nest_active]),
+                        min(v["span"]["m5"]["first"] for v in _nest_active),
+                        max(v["span"]["m5"]["last"] for v in _nest_active),
+                        _rng([v["span"]["m5"]["n"] for v in _nest_active])))
+        _align_txt = ("本班 %d 个指数的分钟末根与日线末根 %s 对齐并激活，"
+                      "其余指数自动降级为「不调置信度」；" % (_nest_n_active, last_date))
+    else:
+        _span_txt = "本班无激活指数（分钟产物缺失/过期或末根与日线不同日）"
+        _align_txt = "本班全部指数未激活，区间套不参与预测；"
     _nbias_sum = sum((v.get("bias", 0) for v in nest_results.values()), 0)
     _nbias_max = max((abs(v.get("bias", 0)) for v in nest_results.values()), default=0)
     _th = 'style="padding:6px 8px;text-align:left;color:#475569;font-weight:600;background:#f8fafc;border-bottom:2px solid #cbd5e1;white-space:nowrap"'
     nest_panel = (
         f'<div class="panel" style="border-left:4px solid #7c3aed;margin:4px 0 16px">'
         f'<h4 style="font-size:15px;color:{BLUE};margin-bottom:8px">大小级别区间套 · 日线 → 30F → 5F 逐级收敛定位 '
-        f'<span style="font-size:12px;color:#64748b;font-weight:400">（缠论区间套定理 · 数据截至 {last_date}）</span></h4>'
+        f'<span style="font-size:12px;color:#64748b;font-weight:400">（缠论区间套定理 · 数据截至 {last_date} · 激活 {_nest_n_active}/5）</span></h4>'
         f'<div class="tablescroll"><table style="width:100%;border-collapse:collapse;font-size:12px">'
         f'<thead><tr><th {_th}>指数</th><th {_th}>大级别（日线）</th><th {_th}>次级别（30F）</th>'
         f'<th {_th}>小级别（5F）</th><th {_th}>收敛状态</th><th {_th}>对推演置信度</th></tr></thead>'
@@ -4676,6 +4692,8 @@ def main():
         f'<b>与上方「日 / 周 / 月三级区间套」的区别</b>：上方是三个宏观级别的<b>方向联立共振</b>（横向投票）；'
         f'本面板是缠论原本意义的<b>大级别背驰定方向 → 次级别 → 小级别逐级收敛定位转折点</b>（纵向递归）。'
         f'「强确认」= 该级别真出现同向背驰；「弱确认」= 仅末笔转向、该级别背驰未成立（如实降权，不冒充收敛）。'
+        f'R557 起：仅末笔转向不抬升收敛级别，L3 三级收敛必须 30F 真同向背驰且 5F 至少方向确认，'
+        f'置信度幅度按 L1→L3 严格单调，杜绝「证据弱却权重高」的倒挂。'
         f'大级别无近端背驰时区间套定理不适用，仅以「次级趋势同步」作 ±2 的轻判据。</p>'
         f'<p style="font-size:12px;color:#334155;line-height:1.75">'
         f'<b>作为预测依据</b>：收敛方向与主路径同向 → 上调推演置信度；收敛指向转折（与主路径反向）→ '
@@ -4684,7 +4702,7 @@ def main():
         f'<p style="font-size:11px;color:#64748b;line-height:1.7;margin-top:6px">'
         f'数据边界：{_span_txt}。{interval_nest.SAMPLE_NOTE} '
         f'分钟序列无长历史、不能做滚动样本外回测，故本项只作结构性判据，<b>不宣称统计增益或胜率改善</b>；'
-        f'分钟末根与日线末根 {last_date} 对齐后才激活，产物缺失/过期自动降级为「不调置信度」。</p>'
+        f'{_align_txt}产物缺失/过期自动降级为「不调置信度」。</p>'
         f'</div>')
 
     # ---- R492: 「今日结构信号」横幅（页面顶部常驻）----
