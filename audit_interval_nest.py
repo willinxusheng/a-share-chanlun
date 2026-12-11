@@ -98,6 +98,27 @@ def run():
         problems.append("L3 门槛异常: (2,2)=L%d（须 L3 双段内背驰）" % _g[(2, 2)][0])
     if _g[(2, 1)][0] >= 3:
         problems.append("L3 过度: 5F 仅末笔转向 (2,1) 被判 L%d（须 ≤L2）" % _g[(2, 1)][0])
+
+    # ---- R559: _confirm 段锚定行为合成断言 ----
+    # 上述 convergence_grade 断言只测「给定 g30/g5 → level/bias」，测不到 _confirm 是否
+    #   把「段外近端背驰」误判成「段内同向背驰」（即 g5 本身是否算错）。这里直接喂合成 state。
+    _anchor = ("2026-11-26 13:30", "2026-11-26 14:30")
+    # 反例1：段内无同向背驰，但近端(段外)有同向背驰 → 必须 ≤ grade 1，绝不能是 2
+    _s5_out = {"bcs": [{"type": "bottom", "start": "2026-12-07 13:40", "end": "2026-12-11 10:50"}],
+               "bc_dir": 1, "last_bi_dir": 1, "first": "2026-12-03 10:55", "last": "2026-12-11 15:00"}
+    _go, _to = interval_nest._confirm(_s5_out, 1, _anchor)
+    if _go >= 2:
+        problems.append("R559 回归: 5F 段外近端背驰被判 grade=%d(%s)，冒充段内收敛" % (_go, _to))
+    # 正例1：段内确有同向背驰 → 必须 grade 2（证明 L3 能力没被误杀）
+    _s5_in = {"bcs": [{"type": "bottom", "start": "2026-11-26 13:00", "end": "2026-11-26 14:20"}],
+              "bc_dir": 1, "last_bi_dir": 1, "first": "2026-11-20 10:00", "last": "2026-12-11 15:00"}
+    _gi, _ti = interval_nest._confirm(_s5_in, 1, _anchor)
+    if _gi != 2:
+        problems.append("R559 误杀: 5F 段内同向背驰被判 grade=%d(%s)，应 grade 2" % (_gi, _ti))
+    # 反例2：无 anchor 时近端同向背驰仍回退 grade 2（兼容披露路径，不应被误改）
+    _gn, _tn = interval_nest._confirm(_s5_out, 1, None)
+    if _gn != 2:
+        problems.append("无anchor回退异常: 近端同向背驰判 grade=%d（应保留 grade 2 兼容）" % _gn)
     # 生产实际输出与纯函数一致性（levels.confirmed 如实记录 g30/g5，可反推）
     for s in SYMS:
         v = out.get(s) or {}
@@ -115,6 +136,48 @@ def run():
             problems.append("%s: 实际(L%d,bias%d) 与 convergence_grade(%d,%d)=(L%d,mag%d) 不符"
                             % (s, v.get("level", 0), v.get("bias", 0),
                                conf[1], conf[2], _lv, _mag))
+
+    # ---- R559: 段锚定真实性（防「段外近端背驰冒充段内收敛」）----
+    # 上述 convergence_grade 反推只校验 level/bias 自洽，抓不到「confirmed=2 是段内还是段外」。
+    # 旧 bug（R558 同族）：_confirm 在「有 anchor 但段内无 hit」时 fall through 到近端判据，
+    #   使 5F 的 12 月近端背驰冒充 11-26 的 30F 背驰段确认 → L2强+3 虚抬成 L3强+6。
+    # 这里直接复算结构：confirmed=2 的级别**必须**真有「段内同向背驰」。
+    for s in SYMS:
+        v = out.get(s) or {}
+        if not v.get("available") or v.get("pivot_dir", 0) == 0:
+            continue
+        if "过期" in (v.get("status") or ""):
+            continue
+        lv = v.get("levels") or []
+        if len(lv) != 3:
+            continue
+        g30, g5 = lv[1].get("confirmed", 0), lv[2].get("confirmed", 0)
+        pdir = v["pivot_dir"]
+        ptype = "bottom" if pdir == 1 else "top"
+        day_r = results[s]
+        rb = chanlun.recent_beichis(day_r["bis"], day_r["beichi"])
+        main_bc, _ = chanlun.pick_recent_bc(rb)
+        pb = chanlun.pick_scenario_bc(rb, main_bc)
+        s30 = interval_nest._level_state(rec["syms"][s]["m30"], interval_nest.MIN_BI_M30)
+        s5 = interval_nest._level_state(rec["syms"][s]["m5"], interval_nest.MIN_BI_M5)
+        anchor30 = None
+        if pb:
+            pbi = day_r["bis"][pb["bi_index"]]
+            anchor30 = (pbi["date_start"], pbi["date_end"])
+        hits30 = []
+        if anchor30:
+            hits30 = [b for b in s30["bcs"] if b["type"] == ptype
+                      and anchor30[0][:10] <= b["end"][:10] <= anchor30[1][:10]]
+        if g30 == 2 and not hits30:
+            problems.append("%s: 30F confirmed=2 但段内无同向背驰（段外冒充）" % s)
+        anchor5 = (hits30[-1]["start"], hits30[-1]["end"]) if hits30 else None
+        hits5 = []
+        if anchor5:
+            hits5 = [b for b in s5["bcs"] if b["type"] == ptype
+                     and anchor5[0][:10] <= b["end"][:10] <= anchor5[1][:10]]
+        if g5 == 2 and (not anchor5 or not hits5):
+            problems.append("%s: 5F confirmed=2 但段内无同向背驰（anchor5=%s hits=%d，段外近端冒充）"
+                            % (s, anchor5, len(hits5)))
     print("  R557 单调性: %r | 倒挂断言 30F真背驰=%d > 双末笔转向=%d | 不可跳级(1,2)=L%d"
           % (_mags, _g[(2, 0)][2], _g[(1, 1)][2], _g[(1, 2)][0]))
 

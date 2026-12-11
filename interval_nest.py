@@ -191,6 +191,9 @@ def _confirm(state, pivot_dir, anchor_span=None):
     grade=-1 明确反向：近端反向背驰且末笔反向（区间套破裂）；
     grade=0 待确认。
     ★ 强弱必须分档：把「末笔转向」与「同向背驰」都算成收敛会高估区间套强度。
+    ★ R559：有 anchor_span 但段内无同向背驰时，**不得**回退到「段外近端背驰」给 grade=2。
+      5F 只有约 7 天历史、覆盖不到 11 月的 30F 背驰段，其 12 月近端背驰与 11-26 的
+      转折点是两个时间点；旧实现在此 fall through 到近端判据，把 L2强+3 虚抬成 L3强+6。
     """
     ptype = "bottom" if pivot_dir == 1 else ("top" if pivot_dir == -1 else None)
     if ptype and anchor_span:
@@ -200,6 +203,17 @@ def _confirm(state, pivot_dir, anchor_span=None):
         if hits:
             hb = hits[-1]  # 段内最近的一条
             return 2, "段内同向背驰✓(%s)" % hb["end"][:16]
+        # R559: 有明确锚定段、段内却无同向背驰 ⇒ 禁止用「段外近端背驰」冒充段内收敛。
+        #   缠论区间套要求的是「该大级别背驰段内的次级别背驰」；段外的近端背驰是
+        #   另一个时间点的信号（典型：5F 只有约 7 天历史，物理上覆盖不到 11 月的
+        #   30F 背驰段），给它打分等于用 12 月的新走势去确认 11-26 的旧转折点，
+        #   时间错配。此处最多退到 grade=1「末笔转向」仅作方向印证，不构成强确认。
+        if state["last_bi_dir"] == pivot_dir:
+            return 1, "段内无背驰·末笔转向"
+        if state["bc_dir"] == -pivot_dir and state["last_bi_dir"] == -pivot_dir:
+            return -1, "段内无背驰·反向未确认"
+        return 0, "段内无同向背驰"
+    # 无锚定段（区间套主线未激活，仅作级别冲突披露/兼容）：才用近端判据。
     if state["bc_dir"] == pivot_dir and pivot_dir != 0:
         return 2, "近端同向背驰✓"
     if state["last_bi_dir"] == pivot_dir and pivot_dir != 0:
