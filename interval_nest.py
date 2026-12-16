@@ -109,6 +109,20 @@ def fetch_minute(sym, period, n=N_BARS, timeout=8):
     return None
 
 
+def trim_to_asof(bars, asof):
+    """R560: 只保留 asof 当日及之前的分钟 bar（纯函数，生产链与门禁共用）。
+
+    腾讯 mkline 固定返回最近 320 根，盘中 CI 会抓到 **asof 之后当日**的未完成 bar：
+    例如日线 asof=12-15、盘中 12-16 12:59 抓取时末根是 12-16 11:30。
+    analyze_nesting 的「末根同日」校验会因此把整份产物判为错配、区间套静默全量降级
+    （12-16 线上报告实测「激活 0/5、bias +0」，而对齐数据本应「激活 5/5、bias +14」）。
+    按 asof 截断后：既不含未来函数（asof 当日 bar 都是已收盘的），又保住盘中班次的功能。
+    """
+    if not bars:
+        return bars
+    return [b for b in bars if b.get("date", "")[:10] <= asof]
+
+
 def fetch_all(out_path=OUT_PATH):
     """抓取 5 指数 × 2 周期。asof 取日线末根，保证与日线序列对齐。"""
     d = json.load(open(os.path.join(BASE, "data.json"), encoding="utf-8"))
@@ -130,8 +144,20 @@ def fetch_all(out_path=OUT_PATH):
         for p in PERIODS:
             bars = fetch_minute(sym, p)
             if bars:
-                one[p] = bars
-                print("  %s.%-3s %d 根  %s → %s" % (sym, p, len(bars), bars[0]["date"], bars[-1]["date"]))
+                cut = trim_to_asof(bars, asof)
+                dropped = len(bars) - len(cut)
+                # 截断后不足 60 根则显式记 error（不写半截序列），保持降级可解释
+                if len(cut) < 60:
+                    rec["errors"].append("%s.%s(asof截断后仅%d根)" % (sym, p, len(cut)))
+                    print("  %s.%-3s asof截断后仅 %d 根，记失败项不写入" % (sym, p, len(cut)))
+                else:
+                    one[p] = cut
+                    if cut[-1]["date"][:10] != asof:
+                        print("  WARN %s.%-3s 截断后末根 %s 未落在 asof %s（该指数本班将降级）"
+                              % (sym, p, cut[-1]["date"][:10], asof))
+                    print("  %s.%-3s %d 根  %s → %s%s"
+                          % (sym, p, len(cut), cut[0]["date"], cut[-1]["date"],
+                             ("（剔除 asof 之后 %d 根盘中 bar）" % dropped) if dropped else ""))
             else:
                 rec["errors"].append("%s.%s" % (sym, p))
             time.sleep(0.25)
@@ -450,15 +476,19 @@ def _selftest(rec):
             raw = json.loads(urllib.request.urlopen(req, timeout=15).read().decode("utf-8"))
             arr = ((raw.get("data") or {}).get(sym) or {}).get(p) or []
             up = {str(r[0]): (float(r[1]), float(r[2]), float(r[3]), float(r[4])) for r in arr}
+            bad = 0
             for b in bars[-5:]:
                 dt = b["date"].replace("-", "").replace(" ", "").replace(":", "")
                 lo = up.get(dt)
                 if lo is None:
-                    print("  %s.%s %s 上游缺 ❌" % (sym, p, dt)); mism += 1; continue
+                    print("  %s.%s %s 上游缺 ❌" % (sym, p, dt)); mism += 1; bad += 1; continue
                 for i, (a, c) in enumerate(zip((b["open"], b["close"], b["high"], b["low"]), lo)):
                     if abs(a - c) > max(0.011, c * 0.0002):
-                        print("  %s.%s %s f%d 本地%.2f 上游%.2f ❌" % (sym, p, dt, i, a, c)); mism += 1
-            print("  %s.%s 末5根逐字段一致 ✅ (%s)" % (sym, p, bars[-1]["date"]))
+                        print("  %s.%s %s f%d 本地%.2f 上游%.2f ❌" % (sym, p, dt, i, a, c)); mism += 1; bad += 1
+            # R560: 旧实现无条件打印「一致 ✅」，有缺失/偏差时也误报绿色，属诚实性瑕疵
+            print("  %s.%s 末5根%s (%s)"
+                  % (sym, p, "逐字段一致 ✅" if bad == 0 else "存在 %d 处不一致 ❌" % bad,
+                     bars[-1]["date"]))
             time.sleep(0.3)
     print("总不一致:", mism)
     return mism

@@ -178,8 +178,35 @@ def run():
         if g5 == 2 and (not anchor5 or not hits5):
             problems.append("%s: 5F confirmed=2 但段内无同向背驰（anchor5=%s hits=%d，段外近端冒充）"
                             % (s, anchor5, len(hits5)))
+    # ---- R560: 盘中 asof 截断（防「盘中 CI 静默全量降级」回归）----
+    # 12-16 12:59 线上实测：日线 asof=12-15、分钟末根=12-16 11:30(盘中)，
+    #   analyze_nesting 末根同日校验把整份产物判错配 → 报告「激活 0/5、bias +0」，
+    #   而对齐数据本应「激活 5/5、bias +14」。修法是 fetch_all 写入前按 asof 截断。
+    _a = "2026-12-15"
+    _bars_mix = [{"date": "2026-12-14 14:00"}, {"date": "2026-12-15 15:00"},
+                 {"date": "2026-12-16 11:30"}, {"date": "2026-12-16 13:30"}]
+    _cut = interval_nest.trim_to_asof(_bars_mix, _a)
+    if len(_cut) != 2 or any(b["date"][:10] > _a for b in _cut) or _cut[-1]["date"][:10] != _a:
+        problems.append("R560 截断失效: trim_to_asof 未剔除 asof 之后 bar 或末根错日: %r" % (_cut,))
+    _bars_ok = [{"date": "2026-12-14 14:00"}, {"date": "2026-12-15 15:00"}]
+    if interval_nest.trim_to_asof(_bars_ok, _a) != _bars_ok:
+        problems.append("R560 误伤: 纯对齐序列被 trim_to_asof 改动")
+    if interval_nest.trim_to_asof([], _a) != []:
+        problems.append("R560 空序列异常: trim_to_asof([]) 应返回 []")
+    # 生产产物不得含 asof 之后任何 bar（日期单调 + 末根同日已隐含，显式钉死）
+    for s in SYMS:
+        for p in interval_nest.PERIODS:
+            bars = (syms.get(s) or {}).get(p)
+            if not isinstance(bars, list):
+                continue
+            future = [b for b in bars if b.get("date", "")[:10] > last_date]
+            if future:
+                problems.append("%s.%s: 含 %d 根 asof(%s) 之后的未来 bar（盘中抢跑）"
+                                % (s, p, len(future), last_date))
     print("  R557 单调性: %r | 倒挂断言 30F真背驰=%d > 双末笔转向=%d | 不可跳级(1,2)=L%d"
           % (_mags, _g[(2, 0)][2], _g[(1, 1)][2], _g[(1, 2)][0]))
+    print("  R560 asof截断: 合成 %d→%d 根 | 误伤检查 OK | 产物未来 bar 检查 OK"
+          % (len(_bars_mix), len(_cut)))
 
     _sum = sum(v.get("bias", 0) for v in out.values())
     print("  asof=%s | 5 指数 × 2 周期 | 激活=%d | bias 合计=%+d | 单点最大=±%d"
