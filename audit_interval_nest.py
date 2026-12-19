@@ -208,6 +208,48 @@ def run():
     print("  R560 asof截断: 合成 %d→%d 根 | 误伤检查 OK | 产物未来 bar 检查 OK"
           % (len(_bars_mix), len(_cut)))
 
+    # ---- R561: 未激活态轻判据方向对齐 ----
+    # 防「结构一致性符号」冒充「主路径支持度」。12-18 实证 深证成指 polarity=-1(看空)、
+    #   日线末笔+1、30F/5F末笔(-1,-1) 向下=支持看空主路径，旧逻辑却因「与末笔反向」
+    #   给 -2 下调看空置信度（应为 +2），与严格分支的 polarity 对齐纪律不一致。
+    _sb_cases = [
+        (1, (-1, -1), -1,  2),   # ★旧逻辑给 -2：主路径看空、小级别向下 → 支持主路径
+        (1, (1, 1), -1, -2),
+        (-1, (-1, -1), 1, -2),   # ★旧逻辑给 +2：主路径看多、小级别向下 → 转折预警
+        (-1, (-1, -1), -1, 2),
+        (1, (1, 1), 1, 2),
+        (1, (-1, 1), -1, 0),     # 方向混合 → 不调
+        (1, (-1, -1), 0, 0),     # 情景中性 → 不调
+    ]
+    for _dd, _dirs, _pol, _want in _sb_cases:
+        _got = interval_nest.sync_bias(_dd, _dirs, _pol)[0]
+        if _got != _want:
+            problems.append("R561 sync_bias(%+d,%r,%+d)=%+d 期望 %+d"
+                            % (_dd, _dirs, _pol, _got, _want))
+    def _old_sync(dd, dirs):
+        if dd in (1, -1) and all(x == dd for x in dirs):
+            return 2
+        if dd in (1, -1) and all(x == -dd for x in dirs):
+            return -2
+        return 0
+    if interval_nest.sync_bias(1, (-1, -1), -1)[0] == _old_sync(1, (-1, -1)):
+        problems.append("R561 回归: 极性相反场景 bias 与旧「结构一致性」符号相同")
+    # 生产输出一致性：未激活态 bias 必须等于 sync_bias(dd, dirs, polarity)
+    for s in SYMS:
+        v = out.get(s) or {}
+        if not v.get("available") or v.get("pivot_dir", 0) != 0:
+            continue
+        dd = results[s]["classify"].get("last_bi_dir", 0)
+        pol = v.get("polarity", 0)
+        _st30 = interval_nest._level_state(rec["syms"][s]["m30"], interval_nest.MIN_BI_M30)
+        _st5 = interval_nest._level_state(rec["syms"][s]["m5"], interval_nest.MIN_BI_M5)
+        _want = interval_nest.sync_bias(dd, (_st30["last_bi_dir"], _st5["last_bi_dir"]), pol)[0]
+        if v.get("bias", 0) != _want:
+            problems.append("%s: 未激活态 bias=%+d 与 sync_bias(dd=%+d,pol=%+d)=%+d 不符"
+                            % (s, v.get("bias", 0), dd, pol, _want))
+    print("  R561 轻判据方向对齐: %d 组真值表 | 旧逻辑回归检测 OK | 生产输出一致性 OK"
+          % len(_sb_cases))
+
     _sum = sum(v.get("bias", 0) for v in out.values())
     print("  asof=%s | 5 指数 × 2 周期 | 激活=%d | bias 合计=%+d | 单点最大=±%d"
           % (rec.get("asof"), sum(1 for v in out.values() if v.get("available")),

@@ -287,6 +287,31 @@ def _unavailable(reason):
             "strength": "—", "pivot_dir": 0, "polarity": 0}
 
 
+def sync_bias(dd, dirs, polarity):
+    """R561: 未激活态「次级趋势同步」轻判据 → (bias, eff, sync_txt, align_txt)。
+
+    纯函数，生产链与 audit_interval_nest 合成断言共用（唯一来源）。
+    eff = 小级别末笔方向（仅当 30F/5F 一致时有效，否则 0）。
+    ★ bias 语义是「对主路径的支持度」，必须相对 polarity 裁定：
+      eff==polarity ⇒ +2（支持主路径）；eff==-polarity ⇒ -2（转折预警）；
+      polarity=0（情景中性）或 eff=0（方向混合）⇒ 0（不调置信度）。
+    与严格区间套分支 `bias = mag if pivot_dir == polarity else -mag` 同构。
+    """
+    if dd in (1, -1) and all(x == dd for x in dirs):
+        eff, sync_txt = dd, "日线末笔与 30F/5F 末笔同向（小级别结构一致）"
+    elif dd in (1, -1) and all(x == -dd for x in dirs):
+        eff, sync_txt = -dd, "日线末笔与 30F/5F 末笔反向（小级别已先背离）"
+    else:
+        eff, sync_txt = 0, "小级别方向混合"
+    if polarity == 0 or eff == 0:
+        bias, align_txt = 0, "情景中性/小级别方向混合，不调置信度"
+    elif eff == polarity:
+        bias, align_txt = 2, "小级别方向与主路径同向，支持主路径(+2)"
+    else:
+        bias, align_txt = -2, "小级别方向与主路径反向，转折预警(-2)"
+    return bias, eff, sync_txt, align_txt
+
+
 def analyze_nesting(day_r, rec_sym, day_asof):
     """单指数区间套分析。返回结构化结果（含参与置信度的 bias）。"""
     m30 = (rec_sym or {}).get("m30")
@@ -317,16 +342,21 @@ def analyze_nesting(day_r, rec_sym, day_asof):
     if pivot_dir == 0:
         # 大级别无背驰段 ⇒ 严格区间套未激活。降级为「次级趋势同步」轻判据：
         # 30F/5F 末笔与日线末笔同向 = 趋势延伸获小级别支持；反向 = 小级别已先背离。
+        # ★ R561 方向对齐：bias 会被直接加到 forecast_confidence，语义是「对主路径的
+        #   支持度」，符号必须相对 polarity 裁定，不能只看「是否与日线末笔同向」。
+        #   旧实现把「同向→+2 / 反向→-2」当置信度修正：当主路径方向与日线末笔
+        #   **相反**时符号整体颠倒。12-18 实证 深证成指 scenario「反弹未回中枢」
+        #   (polarity=-1 看空)、日线末笔 +1、30F/5F 末笔 (-1,-1) 向下=支持看空主路径，
+        #   却因与末笔反向被判 -2 下调看空置信度（应为 +2）。这与严格分支
+        #   `bias = mag if pivot_dir == polarity else -mag` 的纪律不一致。
+        #   统一口径：eff=小级别末笔方向；eff==polarity ⇒ +2（支持主路径），
+        #   eff==-polarity ⇒ -2（转折预警），polarity=0/方向混合 ⇒ 0（不调置信度）。
         dd = cls.get("last_bi_dir", 0)
         dirs = (s30["last_bi_dir"], s5["last_bi_dir"])
-        if dd in (1, -1) and all(x == dd for x in dirs):
-            bias, sync_txt = 2, "日线末笔与 30F/5F 末笔同向（小级别结构一致）"
-        elif dd in (1, -1) and all(x == -dd for x in dirs):
-            bias, sync_txt = -2, "日线末笔与 30F/5F 末笔反向（小级别已先背离）"
-        else:
-            bias, sync_txt = 0, "小级别方向混合"
+        bias, eff, sync_txt, align_txt = sync_bias(dd, dirs, polarity)
         status = "未激活（日线近端无背驰段）"
-        desc = "大级别无背驰段，区间套定理不适用；改用次级趋势同步轻判据：%s。" % sync_txt
+        desc = ("大级别无背驰段，区间套定理不适用；改用次级趋势同步轻判据：%s；%s。"
+                % (sync_txt, align_txt))
         levels = [
             {"name": "日线(大)", "text": "近端无背驰 · 末笔%s" % _arrow(dd),
              "n_bi": len(day_r["bis"]), "confirmed": 0},
