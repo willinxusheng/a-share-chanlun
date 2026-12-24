@@ -14,6 +14,7 @@ audit_interval_nest.py — R556 大小级别区间套「数据链」独立门禁
 """
 import json
 import os
+import re
 import sys
 
 import chanlun
@@ -186,7 +187,13 @@ def run():
     _bars_mix = [{"date": "2026-12-14 14:00"}, {"date": "2026-12-15 15:00"},
                  {"date": "2026-12-16 11:30"}, {"date": "2026-12-16 13:30"}]
     _cut = interval_nest.trim_to_asof(_bars_mix, _a)
-    if len(_cut) != 2 or any(b["date"][:10] > _a for b in _cut) or _cut[-1]["date"][:10] != _a:
+    # R562: 防御性判型 —— 旧版直接 len(_cut) 时，若 trim_to_asof 被改成返回 None
+    #   （故障注入实测）门禁以 TypeError 崩溃退出，虽然 rc≠0 也拦住了，但给不出
+    #   任何 ❌ 诊断，与「门禁要指名道姓说清哪里坏」的纪律不符。改为显式报问题。
+    if not isinstance(_cut, list):
+        problems.append("R560 截断失效: trim_to_asof 返回非 list(%s)，门禁拒绝静默放行"
+                        % type(_cut).__name__)
+    elif len(_cut) != 2 or any(b["date"][:10] > _a for b in _cut) or _cut[-1]["date"][:10] != _a:
         problems.append("R560 截断失效: trim_to_asof 未剔除 asof 之后 bar 或末根错日: %r" % (_cut,))
     _bars_ok = [{"date": "2026-12-14 14:00"}, {"date": "2026-12-15 15:00"}]
     if interval_nest.trim_to_asof(_bars_ok, _a) != _bars_ok:
@@ -205,8 +212,8 @@ def run():
                                 % (s, p, len(future), last_date))
     print("  R557 单调性: %r | 倒挂断言 30F真背驰=%d > 双末笔转向=%d | 不可跳级(1,2)=L%d"
           % (_mags, _g[(2, 0)][2], _g[(1, 1)][2], _g[(1, 2)][0]))
-    print("  R560 asof截断: 合成 %d→%d 根 | 误伤检查 OK | 产物未来 bar 检查 OK"
-          % (len(_bars_mix), len(_cut)))
+    print("  R560 asof截断: 合成 %d→%s 根 | 误伤检查 OK | 产物未来 bar 检查 OK"
+          % (len(_bars_mix), len(_cut) if isinstance(_cut, list) else "非list"))
 
     # ---- R561: 未激活态轻判据方向对齐 ----
     # 防「结构一致性符号」冒充「主路径支持度」。12-18 实证 深证成指 polarity=-1(看空)、
@@ -234,7 +241,7 @@ def run():
         return 0
     if interval_nest.sync_bias(1, (-1, -1), -1)[0] == _old_sync(1, (-1, -1)):
         problems.append("R561 回归: 极性相反场景 bias 与旧「结构一致性」符号相同")
-    # 生产输出一致性：未激活态 bias 必须等于 sync_bias(dd, dirs, polarity)
+    # 内部自洽：未激活态 bias 必须等于 sync_bias(dd, dirs, polarity)
     for s in SYMS:
         v = out.get(s) or {}
         if not v.get("available") or v.get("pivot_dir", 0) != 0:
@@ -247,8 +254,72 @@ def run():
         if v.get("bias", 0) != _want:
             problems.append("%s: 未激活态 bias=%+d 与 sync_bias(dd=%+d,pol=%+d)=%+d 不符"
                             % (s, v.get("bias", 0), dd, pol, _want))
-    print("  R561 轻判据方向对齐: %d 组真值表 | 旧逻辑回归检测 OK | 生产输出一致性 OK"
-          % len(_sb_cases))
+    # ---- R562: 生产输出「真」比对（修旧版「生产输出一致性 OK」虚假自证）----
+    #   旧版只拿本门禁自己 chanlun.analyze() 的原始 classify 复算 out，再与同一份
+    #   results 派生的 sync_bias 比对 ⇒ 纯内部自洽，从未读取 report.html，也没走
+    #   report.py 的 R136 重算 classify（周/月线回写）。名字叫「生产输出一致性」
+    #   却根本没碰生产输出：一旦 R136 重算改变 scenario/last_bi_dir，生产 bias 与
+    #   门禁复算分歧时仍会打 OK ⇒ R546 同族「披露文案本身未经审计」的诚实性瑕疵。
+    #   修法：① 按 R136 口径重算 classify 得 results_prod；② 解析 report.html 区间套
+    #   面板「对推演置信度」列与「本日 bias 合计」逐指数 + 合计双比对；③ 报告 asof
+    #   与 last_date 不一致或产物缺失时如实标注「跳过」，不假装通过。
+    _prod_note = "report.html 缺失，跳过（仅内部自洽）"
+    _prod_cmp = 0
+    _rpath = os.path.join(BASE, "report.html")
+    if os.path.exists(_rpath):
+        _rh = open(_rpath, encoding="utf-8").read()
+        _mi = _rh.find("大小级别区间套 · 日线")
+        if _mi < 0:
+            _prod_note = "report.html 无区间套面板，跳过（仅内部自洽）"
+        else:
+            _mseg = _rh[_mi:_mi + 30000]
+            _mas = re.search(r"数据截至\s*(\d{4}-\d{2}-\d{2})", _mseg)
+            if _mas and _mas.group(1) != last_date:
+                _prod_note = ("report.html asof=%s ≠ %s，跳过（防陈旧报告误比对）"
+                              % (_mas.group(1), last_date))
+            else:
+                _got = []
+                for _row in re.findall(r"<tr>(.*?)</tr>", _mseg, re.S):
+                    _tds = re.findall(r"<td[^>]*>(.*?)</td>", _row, re.S)
+                    if len(_tds) < 6:
+                        continue
+                    _last = re.sub(r"<[^>]+>", "", _tds[-1]).strip()
+                    _mb = re.search(r"([+-]?\d+)\s*(?:支持主路径|转折预警)", _last)
+                    if _mb:
+                        _got.append(int(_mb.group(1)))
+                    elif "不调置信度" in _last:
+                        _got.append(0)
+                # R136 口径：周/月线 classify 重算日线 classify（与 report.py 同源）
+                _rw = {s: chanlun.analyze(data[s]["week_klines"], chanlun.MIN_BI_PCT_WEEK)
+                       for s in SYMS}
+                _rm = {s: chanlun.analyze(data[s]["month_klines"], chanlun.MIN_BI_PCT_MONTH)
+                       for s in SYMS}
+                _rp = {s: dict(results[s]) for s in SYMS}
+                for s in SYMS:
+                    _r, _d = results[s], data[s]
+                    _rp[s]["classify"] = chanlun.classify(
+                        _r["bis"], _r["zhongshu"], _r["beichi"],
+                        _d["klines"][-1]["close"], _rw[s]["classify"],
+                        _r["segments"], _r["seg_beichi"], _rm[s]["classify"])
+                _outp = interval_nest.load_and_analyze(data, _rp, last_date, path=mpath)
+                _want = [_outp.get(s, {}).get("bias", 0) for s in SYMS]
+                if len(_got) != len(SYMS):
+                    problems.append("R562 生产比对: 面板解析到 %d 个 bias（期望 %d），解析契约可能已变"
+                                    % (len(_got), len(SYMS)))
+                else:
+                    for s, g, w in zip(SYMS, _got, _want):
+                        if g != w:
+                            problems.append("R562 生产输出不一致: %s report.html=%+d 但生产口径复算=%+d"
+                                            % (s, g, w))
+                        else:
+                            _prod_cmp += 1
+                    _ms = re.search(r"本日 bias 合计\s*<b>([+-]?\d+)</b>", _mseg)
+                    if _ms and int(_ms.group(1)) != sum(_want):
+                        problems.append("R562 生产合计不一致: report.html=%s 但复算=%+d"
+                                        % (_ms.group(1), sum(_want)))
+                _prod_note = "report.html 逐指数比对 %d/%d" % (_prod_cmp, len(SYMS))
+    print("  R561 轻判据方向对齐: %d 组真值表 | 旧逻辑回归检测 OK | 内部自洽 OK | 生产输出一致性(%s)"
+          % (len(_sb_cases), _prod_note))
 
     _sum = sum(v.get("bias", 0) for v in out.values())
     print("  asof=%s | 5 指数 × 2 周期 | 激活=%d | bias 合计=%+d | 单点最大=±%d"
