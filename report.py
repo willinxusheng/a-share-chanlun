@@ -4636,11 +4636,16 @@ def main():
             return _lvs[i]["text"] if i < len(_lvs) else "—"
         _lv = _nv.get("level", 0)
         _st = _nv.get("status", "—")
+        _stale_row = "过期" in _st
         _stc = "#b45309" if _lv >= 3 else ("#0891b2" if _lv == 2 else "#64748b")
-        if not _nv.get("available"):
-            _stc = "#94a3b8"
+        if not _nv.get("available") or _stale_row:
+            _stc = "#94a3b8"  # R563: 过期态不再用活跃蓝，避免暗示仍在参与预测
         _str = _nv.get("strength", "—")
-        _str_txt = ("%s确认" % _str) if _str not in ("—", "", None) else "不适用"
+        if _stale_row:
+            # R563: 结构级别仅作历史展示，不能与「已过期」并列显示成「L2 · 强确认」。
+            _str_txt = "结构仅作历史展示 · 已过期不调置信度"
+        else:
+            _str_txt = ("%s确认" % _str) if _str not in ("—", "", None) else "不适用"
         _bias = _nv.get("bias", 0)
         if _bias > 0:
             _btxt, _bc = "+%d 支持主路径" % _bias, BLUE
@@ -4677,6 +4682,17 @@ def main():
     else:
         _span_txt = "本班无激活指数（分钟产物缺失/过期或末根与日线不同日）"
         _align_txt = "本班全部指数未激活，区间套不参与预测；"
+    # R563: 「激活 N/5」只表示分钟数据可用，不等于区间套在参与预测。12-30 实证
+    #   5/5 数据激活，但 2 个背驰段过期、3 个未激活 ⇒ bias 合计 0，标题易被误读为
+    #   「5 个指数都靠区间套预测」。如实补一句过期/未激活统计，不改变任何数值口径。
+    _n_stale = sum(1 for v in nest_results.values()
+                   if v.get("available") and "过期" in (v.get("status") or ""))
+    _n_inactive = sum(1 for v in nest_results.values()
+                      if v.get("available") and not v.get("pivot_dir", 0))
+    if _n_stale or _n_inactive:
+        _align_txt += ("本班 %d 个指数区间套过期、%d 个未激活（均不调置信度）；"
+                       "标题「激活 %d/5」仅指分钟数据可用，非指 5 个指数都据此预测；"
+                       % (_n_stale, _n_inactive, _nest_n_active))
     _nbias_sum = sum((v.get("bias", 0) for v in nest_results.values()), 0)
     _nbias_max = max((abs(v.get("bias", 0)) for v in nest_results.values()), default=0)
     _th = 'style="padding:6px 8px;text-align:left;color:#475569;font-weight:600;background:#f8fafc;border-bottom:2px solid #cbd5e1;white-space:nowrap"'

@@ -437,7 +437,13 @@ def analyze_nesting(day_r, rec_sym, day_asof):
     if g5 != 2 and anchor5 and s5["first"][:10] > anchor5[0][:10]:
         _g5_note += "；5F 序列自 %s 起，未覆盖 30F 背驰段(%s 起)，无法段内确认" % (
             s5["first"][:10], anchor5[0][:10])
-    _str_note = ("（%s确认）" % strength) if strength != "—" else ""
+    # R563: 过期态下 strength 只是**历史结构**的收敛级别，不是当前预测依据。
+    #   旧实现仍拼「（强确认）」，得到「区间套过期（距今34天）（强确认）」这种自相
+    #   矛盾的披露（12-30 生产实证）。过期时去掉确认措辞，改用「结构 L2·强 仅作历史展示」，
+    #   把「结构曾经确认」与「时效已过期、不调置信度」明确分开，不误导读者。
+    _str_note = ("（%s确认）" % strength) if (strength != "—" and not _stale) else ""
+    _struct_note = ("；结构 L%d%s 仅作历史展示"
+                    % (level, ("·%s" % strength) if strength != "—" else "")) if _stale else ""
     # 置信度方向与幅度：收敛若与当前主路径同向 ⇒ 提升主路径概率；
     # 收敛指向转折（与主路径反向）⇒ 提前预警、下调主路径概率。情景中性时不调。
     # mag 由 convergence_grade 给出（唯一来源），最大 ±6 ⇒ p_main 影响 ≤0.018，
@@ -449,8 +455,8 @@ def analyze_nesting(day_r, rec_sym, day_asof):
         eff = "支持主路径(+%d)" % mag if bias > 0 else "转折预警(%d)" % bias
     else:
         bias, eff = 0, "不调置信度"
-    desc = ("%s → 30F %s → 5F %s；%s%s，%s%s。"
-            % (pdir_txt, t30, t5, status, _str_note, eff, _g5_note))
+    desc = ("%s → 30F %s → 5F %s；%s%s%s，%s%s。"
+            % (pdir_txt, t30, t5, status, _str_note, _struct_note, eff, _g5_note))
     return {"available": True, "status": status, "desc": desc, "bias": bias,
             "level": level, "levels": levels, "span": span, "note": SAMPLE_NOTE,
             "strength": strength, "pivot_dir": pivot_dir, "polarity": polarity}

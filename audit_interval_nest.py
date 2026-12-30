@@ -125,14 +125,16 @@ def run():
         v = out.get(s) or {}
         if not v.get("available") or v.get("pivot_dir", 0) == 0:
             continue
-        if "过期" in (v.get("status") or ""):
-            continue  # 过期态 bias 被有意归零，不参与一致性反推
+        # R563: 旧版对过期态直接 continue ⇒ 收敛级别、bias 完全不受约束。
+        #   实跑注入证明：把过期态 bias 改成 +6 且同步改面板，门禁仍打「OK 全部通过」。
+        #   现改为：结构自洽照常反推（level），但过期态 bias 必须严格为 0。
+        _is_stale = "过期" in (v.get("status") or "")
         conf = [x.get("confirmed", 0) for x in (v.get("levels") or [])]
         if len(conf) != 3:
             problems.append("%s: 三级明细不足 3 行" % s)
             continue
         _lv, _st, _mag = interval_nest.convergence_grade(conf[1], conf[2])
-        _expect = _mag if (v.get("polarity", 0) != 0 and _lv >= 2) else 0
+        _expect = 0 if _is_stale else (_mag if (v.get("polarity", 0) != 0 and _lv >= 2) else 0)
         if _lv != v.get("level") or abs(v.get("bias", 0)) != _expect:
             problems.append("%s: 实际(L%d,bias%d) 与 convergence_grade(%d,%d)=(L%d,mag%d) 不符"
                             % (s, v.get("level", 0), v.get("bias", 0),
@@ -147,8 +149,8 @@ def run():
         v = out.get(s) or {}
         if not v.get("available") or v.get("pivot_dir", 0) == 0:
             continue
-        if "过期" in (v.get("status") or ""):
-            continue
+        # R563: 过期态的「结构曾经确认」同样是事实陈述，段锚定真实性照常校验，
+        #   不能因为已过期就放任 confirmed=2 由段外近端背驰冒充。
         lv = v.get("levels") or []
         if len(lv) != 3:
             continue
@@ -320,6 +322,48 @@ def run():
                 _prod_note = "report.html 逐指数比对 %d/%d" % (_prod_cmp, len(SYMS))
     print("  R561 轻判据方向对齐: %d 组真值表 | 旧逻辑回归检测 OK | 内部自洽 OK | 生产输出一致性(%s)"
           % (len(_sb_cases), _prod_note))
+
+    # ---- R563: 区间套过期态的置信度纪律与披露诚实性 ----
+    # 12-30 首次出现 STALE_DAYS 触发（日线背驰段距今 34 天）：生产报告把
+    # 「区间套过期」与「L2 · 强确认」并列且沿用活跃蓝，desc 出现「过期（强确认）」
+    # 的自相矛盾表述；旧门禁两处 continue 又让过期态绕过全部结构断言 ——
+    # 故障注入实证：代码与面板同源地设 bias=+6/+12 时旧门禁 rc=0 并打「OK 全部通过」。
+    _n_stale = 0
+    for s in SYMS:
+        v = out.get(s) or {}
+        if not v.get("available") or "过期" not in (v.get("status") or ""):
+            continue
+        _n_stale += 1
+        if v.get("bias", 0) != 0:
+            problems.append("R563 %s: 区间套已过期却 bias=%+d，必须 0（不调置信度）"
+                            % (s, v.get("bias", 0)))
+        d = v.get("desc") or ""
+        if re.search(r"（(?:强|弱)确认）", d):
+            problems.append("R563 %s: 过期态 desc 仍含「（强/弱）确认」，与「已过期」矛盾" % s)
+        if "不调置信度" not in d:
+            problems.append("R563 %s: 过期态 desc 未披露「不调置信度」" % s)
+        if "仅作历史展示" not in d:
+            problems.append("R563 %s: 过期态 desc 未把历史结构与当前时效分开披露" % s)
+        _mday = re.search(r"距今\s*(\d+)\s*天", v.get("status") or "")
+        if _mday and int(_mday.group(1)) <= interval_nest.STALE_DAYS:
+            problems.append("R563 %s: 判为过期但距今 %s 天 ≤ STALE_DAYS=%d（误判过期）"
+                            % (s, _mday.group(1), interval_nest.STALE_DAYS))
+    # 面板侧：过期行的「收敛状态」列不得再写「强确认」，且须写明已过期不调置信度
+    if os.path.exists(_rpath) and _prod_cmp == len(SYMS):
+        _rh2 = open(_rpath, encoding="utf-8").read()
+        _mi2 = _rh2.find("大小级别区间套 · 日线")
+        if _mi2 >= 0:
+            for _row in re.findall(r"<tr>(.*?)</tr>", _rh2[_mi2:_mi2 + 30000], re.S):
+                _tds = re.findall(r"<td[^>]*>(.*?)</td>", _row, re.S)
+                if len(_tds) >= 6 and "区间套过期" in _tds[4]:
+                    if "确认</div>" in _tds[4]:
+                        problems.append("R563 面板: 过期行仍显示「强/弱确认」，与过期状态矛盾")
+                    if "已过期不调置信度" not in _tds[4]:
+                        problems.append("R563 面板: 过期行未写明「已过期不调置信度」")
+        if "均不调置信度" not in _rh2[_mi2:_mi2 + 30000]:
+            problems.append("R563 面板: 未披露本班过期/未激活统计（「激活 N/5」易被误读）")
+    print("  R563 过期态纪律: 本班 %d 个过期 | bias 必须 0 | 历史结构与时效分离 | 面板文案一致"
+          % _n_stale)
 
     _sum = sum(v.get("bias", 0) for v in out.values())
     print("  asof=%s | 5 指数 × 2 周期 | 激活=%d | bias 合计=%+d | 单点最大=±%d"
