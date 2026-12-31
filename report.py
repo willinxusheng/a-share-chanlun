@@ -3397,7 +3397,7 @@ def rr_table(data, results, recent_n=8):
 
 
 def robustness_table(robust, data):
-    """样本外稳健性检验表：早年(2021~split前) vs 近两年(split起) 买方信号胜率对比，检测校准过拟合。
+    """样本外稳健性检验表：早年(2021~split前) vs 切分后(split起) 买方信号胜率对比，检测校准过拟合。
 
     R342: 早/近/变化/判定全列统一采用 R326 walk-forward 多切分真均值口径(walk_forward.early_rate /
     recent_rate / decay)——此前渲染仍用 pooled 跨切分累计样本折算(early/recent 累计结构仅保留作
@@ -3421,13 +3421,13 @@ def robustness_table(robust, data):
         em, rm = _pick(early), _pick(recent)   # 仅作样本量护栏(pooled 累计计数; 极小样本 per-split 均值同样不可信)
         if wf_er is not None and wf_rr is not None and wf_d is not None:
             diff_txt = "%+.0fpt" % (wf_d * 100)
-            # 样本充足性护栏：早年或近两年买方累计样本任一不足 20，早期胜率(尤极小样本易出 100%)
+            # 样本充足性护栏：早年或切分后买方累计样本任一不足 20，早期胜率(尤极小样本易出 100%)
             # 不可信，衰减 pt 多为抽样噪声，禁止据此发「过拟合」告警——与 build_quality_cert 的
             # regime 判定 n>=20 可靠性口径一致。仅给中性「样本不足·难判定」，避免误导。
             if (em is None or em[2] < 20) or (rm is None or rm[2] < 20):
                 verdict = badge('样本不足 · 难判定', '#64748b')
             elif wf_d <= -0.15:
-                verdict = badge('近两年显著衰减 · 校准或存过拟合', '#d97706', '⚠ ')
+                verdict = badge('切分后显著衰减 · 校准或存过拟合', '#d97706', '⚠ ')
             elif wf_d >= -0.05:
                 verdict = badge('样本外稳定', GREEN, '✓ ')
             else:
@@ -3448,12 +3448,12 @@ def robustness_table(robust, data):
           <td class="tac">{n_txt}</td>
           <td>{verdict}</td>
         </tr>""")
-    _tbl = """<h3 class="fc-title">样本外稳健性检验<span class="fc-sub">早年 vs 近两年 · 检测校准过拟合</span></h3>
+    _tbl = """<h3 class="fc-title">样本外稳健性检验<span class="fc-sub">早年 vs 切分后 · {SPLIT} · 检测校准过拟合</span></h3>
       <table class="tbl">
       <colgroup><col style="width:140px"><col style="width:calc((100%% - 140px)/5)"><col style="width:calc((100%% - 140px)/5)"><col style="width:calc((100%% - 140px)/5)"><col style="width:calc((100%% - 140px)/5)"><col style="width:calc((100%% - 140px)/5)"></colgroup>
-      <thead><tr><th>指数</th><th class="tac">早年买方信号胜率*</th><th class="tac">近两年买方信号胜率*</th><th class="tac">变化</th><th class="tac">买方样本量(早/近)</th><th>样本外稳健性</th></tr></thead>
+      <thead><tr><th>指数</th><th class="tac">早年买方信号胜率*</th><th class="tac">切分后买方信号胜率*</th><th class="tac">变化</th><th class="tac">买方样本量(早/近)</th><th>样本外稳健性</th></tr></thead>
       <tbody>%s</tbody></table>
-      <p style="font-size:12px;color:#64748b;margin-top:8px">买方信号（一类买·三类买，持有 20 日）按 {SPLIT} 多个切分点分别折算胜率后对切分点取均值（walk-forward，R326）。<b>判定一律用切分均值而非跨切分累计</b>——累计会把早年样本重复计数使胜率差失真（实测：上证累计口径 -43pt 实为 -2pt 稳定；沪深300 累计 +12pt 实为 -13pt 显著衰减）。近两年显著下滑(≥15pt)提示过拟合风险；持平/更高则样本外稳定。<b>早年或近两年买方样本&lt;20 时判定为「样本不足·难判定」，不据此发过拟合告警</b>（极小样本易出 100%% 胜率致衰减失真）。样本量列为早年/近两年买方信号累计计数，仅作可靠性参考。<b>段级买点（段一买·段二买·段三买）<u>不在本表范围内</u></b>——全市场 5 指数 2021 至今段级买点合计 68 条（段一买 27 / 段二买 26 / 段三买 15），再按指数×早年/近两年四分后每格只有个位数，切分均值无统计意义；纳入只会产出「100%% 胜率」这类假信号。段级的表现见上方回测汇总表（各周期分列、与笔级不混计）。不构成投资建议。</p>""".replace("{SPLIT}", split)
+      <p style="font-size:12px;color:#64748b;margin-top:8px"><b>R564 口径澄清：「切分后」= 各切分点起至今，跨度随日历年份自然延长（非固定两年）；切分点固定为 {SPLIT}，故早年/切分后两段的样本量会逐年变化，不宣称固定年数窗口。</b>买方信号（一类买·三类买，持有 20 日）按 {SPLIT} 多个切分点分别折算胜率后对切分点取均值（walk-forward，R326）。<b>判定一律用切分均值而非跨切分累计</b>——累计会把早年样本重复计数使胜率差失真（实测：上证累计口径 -43pt 实为 -2pt 稳定；沪深300 累计 +12pt 实为 -13pt 显著衰减）。切分后显著下滑(≥15pt)提示过拟合风险；持平/更高则样本外稳定。<b>早年或切分后买方样本&lt;20 时判定为「样本不足·难判定」，不据此发过拟合告警</b>（极小样本易出 100%% 胜率致衰减失真）。样本量列为早年/切分后买方信号累计计数，仅作可靠性参考。<b>段级买点（段一买·段二买·段三买）<u>不在本表范围内</u></b>——全市场 5 指数 2021 至今段级买点合计 68 条（段一买 27 / 段二买 26 / 段三买 15），再按指数×早年/切分后四分后每格只有个位数，切分均值无统计意义；纳入只会产出「100%% 胜率」这类假信号。段级的表现见上方回测汇总表（各周期分列、与笔级不混计）。不构成投资建议。</p>""".replace("{SPLIT}", split)
     return _tbl % "".join(rows)
 
 
@@ -4494,7 +4494,7 @@ def main():
         _bt.update(backtest_signals(d["klines"], results[sym], exclude_last=True,
                                     signals=results[sym].get("seg_signals") or []))
         backtests[sym] = _bt
-    # 样本外稳健性检验：按 2024-01-01 切分早年/近两年，检测校准过拟合
+    # 样本外稳健性检验：按多切分点切分早年/切分后（R564：切分点固定、跨度随年份延长，勿再写「近两年」）
     robust = {sym: backtest_robustness(d["klines"], results[sym],
                                         splits=("2022-01-01", "2023-01-01", "2024-01-01"))
               for sym, d in data.items()}

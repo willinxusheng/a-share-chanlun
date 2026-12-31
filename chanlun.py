@@ -2287,7 +2287,7 @@ def backtest_signals(klines, result, horizons=(5, 10, 20, 60), exclude_last=Fals
 def backtest_robustness(klines, result, splits=("2022-01-01", "2023-01-01", "2024-01-01"),
                         horizons=(10, 20, 60), exclude_last=True):
     """样本外稳健性检验（滚动 walk-forward）：用多个切分点分别把买卖点信号分为「早年」与
-    「近两年」两段，各自统计全部六类买卖点信号（一类买/卖、二类买/卖、三类买/卖，
+    「切分后（近年）」两段（R564：分界点固定、该段跨度随日历年份延长，非固定两年），各自统计全部六类买卖点信号（一类买/卖、二类买/卖、三类买/卖，
     按信号方向判胜负：买点 ret>0 胜 / 卖点 ret<0 胜）的胜负率与平均收益；
     R326: 每个切分点单独折算胜率后对切分点取均值（真 walk-forward 均值）——
     此前的 pooled 累计会让早年样本跨切分重复计数 2~3 次，把「近年胜率衰减」信号
